@@ -18,6 +18,7 @@ KNIGHT_SHUFFLE = [
     ((5, 5), (7, 6)),  # Ng1
     ((2, 5), (0, 6)),  # Ng8
 ]
+HORIZON_FEN = "6k1/ppp2ppp/3q4/8/4N3/8/PPPP1PPP/6K1 w - - 0 1"
 
 
 def test_bot_returns_legal_move_and_restores_position():
@@ -177,4 +178,45 @@ def test_bot_scores_a_threefold_search_node_as_a_draw():
 
     for _ in range(len(clone._search_stack)):
         clone.undo_move()
+    clone.set_search_mode(False)
+
+
+def test_quiescence_sees_the_recapture_after_a_queen_capture():
+    engine = load_position(HORIZON_FEN)
+    clone = engine.clone()
+    clone.set_search_mode(True)
+
+    capture = find_move(clone, (4, 4), (2, 3))  # Nxd6
+    assert capture.piece_captured == "bQ"
+    clone.confirm_move(capture)
+    board_after_capture = [row[:] for row in clone.board_state.board]
+
+    bot = Bot(depth=2)
+    bot.engine = clone
+
+    static_score = bot._evaluate_board()
+    quiet_score = bot._quiescence(-math.inf, math.inf)
+
+    # Static evaluation counts the queen; quiescence also sees cxd6.
+    assert quiet_score < static_score - 200
+    assert clone.board_state.board == board_after_capture
+
+    clone.undo_move()
+    clone.set_search_mode(False)
+
+
+def test_quiescence_honours_an_external_stop_event():
+    stop_event = threading.Event()
+    stop_event.set()
+    engine = load_position(HORIZON_FEN)
+    clone = engine.clone()
+    clone.set_search_mode(True)
+    clone.confirm_move(find_move(clone, (4, 4), (2, 3)))
+
+    bot = Bot(depth=2, stop_event=stop_event)
+    bot.engine = clone
+
+    assert bot._quiescence(-math.inf, math.inf) == bot._evaluate_board()
+
+    clone.undo_move()
     clone.set_search_mode(False)

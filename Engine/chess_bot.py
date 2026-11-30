@@ -6,10 +6,12 @@ class Bot:
         depth:int = 3,
         time_limit: float | None = None,
         stop_event: threading.Event | None = None,
+        max_quiescence_depth: int = 6,
     ):
         self.engine = Engine()
         self.depth:int = depth
         self.time_limit = time_limit          # None = search every requested depth
+        self.max_quiescence_depth = max_quiescence_depth
         self._deadline: float | None = None
         self._aborted = False
         self._stop_event = (
@@ -152,6 +154,81 @@ class Bot:
         """
         return self.engine.evaluate()
 
+    def _capture_gain(self, move: Move) -> int:
+        """Material gained by a capture/promotion, used for delta pruning."""
+        gain = 0
+        if move.piece_captured:
+            gain += MG_PIECE_VALUES.get(move.piece_captured[1], 0)
+        if move.promoted_to:
+            gain += (
+                MG_PIECE_VALUES.get(move.promoted_to[1], 0)
+                - MG_PIECE_VALUES.get(move.piece_moved[1], 0)
+            )
+        return gain
+
+    def _quiescence(self, alpha: float, beta: float, qdepth: int = 0) -> float:
+        """
+        @brief Extend the horizon with captures and promotions only.
+
+        @details Uses the static evaluation as a standing pat, prunes branches
+                 that cannot improve it within the current window, and reuses
+                 the lightweight search make/unmake path. Draw and cancellation
+                 checks stay active at every node.
+        """
+        if self._should_abort():
+            return self._evaluate_board()
+        if self._is_search_draw():
+            return 0
+
+        stand_pat = self._evaluate_board()
+        if qdepth >= self.max_quiescence_depth:
+            return stand_pat
+
+        maximizing = self.engine.white_to_move
+        if maximizing:
+            if stand_pat >= beta:
+                return stand_pat
+            alpha = max(alpha, stand_pat)
+        else:
+            if stand_pat <= alpha:
+                return stand_pat
+            beta = min(beta, stand_pat)
+
+        captures = [
+            move
+            for move in self._get_all_legal_moves()
+            if move.piece_captured or move.promoted_to
+        ]
+        captures = self._order_moves(captures)
+        best = stand_pat
+
+        for move in captures:
+            if self._should_abort():
+                break
+            gain = self._capture_gain(move)
+            if maximizing and stand_pat + gain + 200 < alpha:
+                continue
+            if not maximizing and stand_pat - gain - 200 > beta:
+                continue
+
+            self.engine.confirm_move(move)
+            score = self._quiescence(alpha, beta, qdepth + 1)
+            self.engine.undo_move()
+            if self._aborted:
+                break
+
+            if maximizing:
+                best = max(best, score)
+                alpha = max(alpha, best)
+                if alpha >= beta:
+                    break
+            else:
+                best = min(best, score)
+                beta = min(beta, best)
+                if beta <= alpha:
+                    break
+        return best
+
     def _minimax(self, depth:int, alpha:int, beta:int):
         """
         @brief The recursive brain of the bot.
@@ -160,10 +237,10 @@ class Bot:
         if self._should_abort():
             return self._evaluate_board()
 
-        # Base_Case-01  |   We reached the bottom of our search tree. Draws are
-        #                   checked here because no legal-move scan is needed.
+        # Base_Case-01  |   We reached the bottom of our search tree, so resolve
+        #                   any pending captures before trusting the evaluation.
         if depth == 0:
-            return 0 if self._is_search_draw() else self._evaluate_board()
+            return self._quiescence(alpha, beta)
 
         valid_moves = self._get_all_legal_moves()
         valid_moves = self._order_moves(valid_moves)
