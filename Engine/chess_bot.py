@@ -17,6 +17,8 @@ class Bot:
         self.max_quiescence_depth = max_quiescence_depth
         self._deadline: float | None = None
         self._aborted = False
+        self._killers: dict[int, list[tuple | None]] = {}
+        self._history: dict[tuple, int] = {}
         self._stop_event = (
             stop_event if stop_event is not None else threading.Event()
         )
@@ -38,6 +40,8 @@ class Bot:
             self._stop_event = stop_event
         self.engine = engine
         self._aborted = False
+        self._killers = {}
+        self._history = {}
         self._deadline = (
             time.monotonic() + self.time_limit
             if self.time_limit is not None
@@ -82,6 +86,7 @@ class Bot:
         if not valid_moves:
             return None
         random.shuffle(valid_moves)     # Shuffle moves so, moves wont be repeated in same states of diff games.
+        valid_moves = self._order_moves(valid_moves, ply=0)
 
         maximizing = self.engine.white_to_move
         best_move = None
@@ -142,15 +147,57 @@ class Bot:
         """
         return self.engine.all_legal_moves()
 
-    def _order_moves(self, moves: list[Move]) -> list[Move]:
-        def score(move):
+    @staticmethod
+    def _move_key(move: Move) -> tuple:
+        """Hashable identity for ordering heuristics; Move itself is mutable."""
+        return (
+            move.piece_moved,
+            move.start_sq,
+            move.end_sq,
+            move.piece_captured,
+            move.promoted_to,
+            move.is_enpassant,
+            move.castle_side,
+        )
+
+    def _order_moves(self, moves: list[Move], ply: int = 0) -> list[Move]:
+        """Rank captures, promotions, killers, and history-scored quiet moves."""
+        killers = self._killers.get(ply, [])
+
+        def score(move: Move) -> int:
+            value = 0
             if move.piece_captured:
-                victim = MG_PIECE_VALUES[move.piece_captured[1]]
-                attacker = MG_PIECE_VALUES[move.piece_moved[1]]
-                return victim - attacker   # capturing a queen with a pawn ranks highest
-            return 0
+                victim = MG_PIECE_VALUES.get(move.piece_captured[1], 0)
+                attacker = MG_PIECE_VALUES.get(move.piece_moved[1], 0)
+                value += 1_000_000 + victim * 10 - attacker
+            if move.promoted_to:
+                value += 900_000 + self._capture_gain(move)
+            if not move.piece_captured and not move.promoted_to:
+                key = self._move_key(move)
+                if key in killers:
+                    value += 500_000
+                value += min(self._history.get(key, 0), 100_000)
+            return value
+
         return sorted(moves, key=score, reverse=True)
-    
+
+    def _is_quiet(self, move: Move) -> bool:
+        return not move.piece_captured and not move.promoted_to
+
+    def _record_cutoff(self, move: Move, ply: int) -> None:
+        """Remember a quiet cutoff move for this ply and the history heuristic."""
+        if not self._is_quiet(move):
+            return
+        key = self._move_key(move)
+        killers = self._killers.setdefault(ply, [None, None])
+        if key not in killers:
+            killers.pop()
+            killers.insert(0, key)
+        self._history[key] = min(
+            self._history.get(key, 0) + max(1, self.depth - ply) ** 2,
+            100_000,
+        )
+
     def _evaluate_board(self) -> float:
         """
         @brief Static evaluation. Positive scores favor White, negative favor Black.
@@ -202,7 +249,7 @@ class Bot:
             for move in self._get_all_legal_moves()
             if move.piece_captured or move.promoted_to
         ]
-        captures = self._order_moves(captures)
+        captures = self._order_moves(captures, ply=qdepth)
         best = stand_pat
 
         for move in captures:
@@ -249,7 +296,7 @@ class Bot:
             return self._quiescence(alpha, beta)
 
         valid_moves = self._get_all_legal_moves()
-        valid_moves = self._order_moves(valid_moves)
+        valid_moves = self._order_moves(valid_moves, ply=ply)
 
         # Base_Case-02  |   Is the game over ? Checkmate takes priority over draws.
         if not valid_moves:
@@ -278,6 +325,7 @@ class Bot:
                 alpha = max (alpha,evaluation)
                 # Pruning condition: Beta Cutoff
                 if beta <= alpha:
+                    self._record_cutoff(move, ply)
                     break
             return max_eval
         else:
@@ -292,6 +340,7 @@ class Bot:
                 beta = min(beta, evaluation)
                 # Pruning condition: Alpha Cutoff
                 if beta <= alpha:
+                    self._record_cutoff(move, ply)
                     break
             return min_eval
        

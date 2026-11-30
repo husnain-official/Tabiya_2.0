@@ -5,6 +5,7 @@ import threading
 import time
 
 from Engine.chess_bot import MATE_SCORE, Bot
+from Engine.chess_engine import Move
 from tests.support import all_legal_moves, find_move, load_position, mirror
 
 MIDGAME_FEN = (
@@ -244,3 +245,50 @@ def test_mate_scores_shorten_with_ply_and_flip_with_the_winner():
     bot.engine = mirrored
 
     assert bot._minimax(1, -math.inf, math.inf, ply=1) == -(MATE_SCORE - 1)
+
+
+def test_move_ordering_prefers_the_more_valuable_capture():
+    bot = Bot(depth=2)
+    pawn_capture = Move(
+        start_sq=(6, 4), piece_moved="wp", end_sq=(5, 3), piece_captured="bP"
+    )
+    queen_capture = Move(
+        start_sq=(7, 0), piece_moved="wR", end_sq=(4, 0), piece_captured="bQ"
+    )
+
+    assert bot._order_moves([pawn_capture, queen_capture])[0] is queen_capture
+
+
+def test_killer_moves_are_preferred_at_the_same_ply_only():
+    bot = Bot(depth=4)
+    killer = Move(start_sq=(7, 6), piece_moved="wN", end_sq=(5, 5))
+    other = Move(start_sq=(7, 1), piece_moved="wN", end_sq=(5, 2))
+
+    bot._record_cutoff(killer, ply=2)
+
+    assert bot._order_moves([other, killer], ply=2)[0] is killer
+    assert bot._move_key(killer) not in bot._killers.get(1, [])
+
+
+def test_history_heuristic_prefers_frequently_successful_quiet_moves():
+    bot = Bot(depth=4)
+    repeated = Move(start_sq=(7, 6), piece_moved="wN", end_sq=(5, 5))
+    other = Move(start_sq=(7, 1), piece_moved="wN", end_sq=(5, 2))
+
+    for ply in (1, 2, 3):
+        bot._record_cutoff(repeated, ply)
+
+    assert bot._history[bot._move_key(repeated)] > 0
+    assert bot._order_moves([other, repeated], ply=4)[0] is repeated
+
+
+def test_choose_move_resets_ordering_state_between_searches():
+    bot = Bot(depth=2, time_limit=0)
+    bot._record_cutoff(
+        Move(start_sq=(7, 6), piece_moved="wN", end_sq=(5, 5)), ply=1
+    )
+
+    bot.choose_move(load_position().clone())
+
+    assert bot._killers == {}
+    assert bot._history == {}
