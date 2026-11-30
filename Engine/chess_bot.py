@@ -1,5 +1,8 @@
 from Engine.chess_engine import Engine,Move, MG_PIECE_VALUES
 import math,random,threading,time
+
+MATE_SCORE = 100000
+
 class Bot:
     def __init__(
         self,
@@ -92,7 +95,7 @@ class Bot:
             # The engine makes its move.
             self.engine.confirm_move(move)
             # 1 move already made, -> depth - 1
-            score = self._minimax(depth - 1, alpha, beta)
+            score = self._minimax(depth - 1, alpha, beta, ply=1)
             # Return board to starting position
             self.engine.undo_move()
             if self._aborted:
@@ -229,9 +232,12 @@ class Bot:
                     break
         return best
 
-    def _minimax(self, depth:int, alpha:int, beta:int):
+    def _minimax(self, depth:int, alpha:int, beta:int, ply:int = 0):
         """
         @brief The recursive brain of the bot.
+
+        @param ply Number of moves already made from the root, used to prefer
+                   shorter mates over longer ones.
         """
         # Base_Case-00  |   Time or cancellation expired; unwind without using this branch.
         if self._should_abort():
@@ -249,9 +255,9 @@ class Bot:
         if not valid_moves:
             kings_position = self.engine.current_kings_position()
             if self.engine.rules.king_in_check(self.engine.white_to_move, kings_position):
-                # Checkmate: Return a massive score favoring the winning side
-                score  = -99999 if self.engine.white_to_move else 99999
-                return score
+                # Checkmate: prefer shorter wins and delay longer losses.
+                mate_score = MATE_SCORE - ply
+                return -mate_score if self.engine.white_to_move else mate_score
             # Stalemate
             return 0
 
@@ -264,7 +270,7 @@ class Bot:
             max_eval = - math.inf
             for move in valid_moves:
                 self.engine.confirm_move(move)
-                evaluation = self._minimax(depth-1, alpha,beta)
+                evaluation = self._minimax(depth-1, alpha, beta, ply + 1)
                 self.engine.undo_move()
                 if self._aborted:
                     return max_eval
@@ -278,7 +284,7 @@ class Bot:
             min_eval = math.inf
             for move in valid_moves:
                 self.engine.confirm_move(move)
-                evaluation = self._minimax(depth-1, alpha,beta)
+                evaluation = self._minimax(depth-1, alpha, beta, ply + 1)
                 self.engine.undo_move()
                 if self._aborted:
                     return min_eval

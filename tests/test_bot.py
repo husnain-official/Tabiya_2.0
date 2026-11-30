@@ -4,8 +4,8 @@ import math
 import threading
 import time
 
-from Engine.chess_bot import Bot
-from tests.support import all_legal_moves, find_move, load_position
+from Engine.chess_bot import MATE_SCORE, Bot
+from tests.support import all_legal_moves, find_move, load_position, mirror
 
 MIDGAME_FEN = (
     "r1bqkbnr/pppp1ppp/2n5/4p3/2B1P3/5N2/PPPP1PPP/RNBQK2R w KQkq - 0 1"
@@ -220,3 +220,27 @@ def test_quiescence_honours_an_external_stop_event():
 
     clone.undo_move()
     clone.set_search_mode(False)
+
+
+def _mated_position():
+    engine = load_position(MATE_IN_ONE_FEN)
+    engine.confirm_move(find_move(engine, (7, 0), (0, 0)))  # Ra8#
+    assert engine.has_any_legal_moves() is False
+    return engine
+
+
+def test_mate_scores_shorten_with_ply_and_flip_with_the_winner():
+    terminal = _mated_position()
+    assert terminal.white_to_move is False
+
+    bot = Bot(depth=2)
+    bot.engine = terminal
+
+    assert bot._minimax(1, -math.inf, math.inf, ply=1) == MATE_SCORE - 1
+    assert bot._minimax(1, -math.inf, math.inf, ply=3) == MATE_SCORE - 3
+
+    mirrored = mirror(terminal)
+    assert mirrored.white_to_move is True
+    bot.engine = mirrored
+
+    assert bot._minimax(1, -math.inf, math.inf, ply=1) == -(MATE_SCORE - 1)
