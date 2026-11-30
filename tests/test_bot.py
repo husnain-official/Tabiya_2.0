@@ -1,16 +1,23 @@
 """Bot search behaviour: iterative deepening, time limits, and position safety."""
 
+import math
 import threading
 import time
 
 from Engine.chess_bot import Bot
-from tests.support import all_legal_moves, load_position
+from tests.support import all_legal_moves, find_move, load_position
 
 MIDGAME_FEN = (
     "r1bqkbnr/pppp1ppp/2n5/4p3/2B1P3/5N2/PPPP1PPP/RNBQK2R w KQkq - 0 1"
 )
 MATE_IN_ONE_FEN = "6k1/5ppp/8/8/8/8/8/R5K1 w - - 0 1"
 STALEMATE_FEN = "k7/8/1QK5/8/8/8/8/8 b - - 0 1"
+KNIGHT_SHUFFLE = [
+    ((7, 6), (5, 5)),  # Nf3
+    ((0, 6), (2, 5)),  # Nf6
+    ((5, 5), (7, 6)),  # Ng1
+    ((2, 5), (0, 6)),  # Ng8
+]
 
 
 def test_bot_returns_legal_move_and_restores_position():
@@ -135,3 +142,39 @@ def test_bot_honours_an_external_stop_event():
     assert move in all_legal_moves(engine)
     assert clone.logs.undo_stack == []
     assert clone.search_mode is False
+
+
+def test_bot_detects_insufficient_material_and_fifty_move_draws():
+    bot = Bot(depth=2)
+
+    bare_kings = load_position("4k3/8/8/8/8/8/8/4K3 w - - 0 1")
+    bare_kings.set_search_mode(True)
+    bot.engine = bare_kings
+    assert bot._is_search_draw() is True
+
+    long_game = load_position("4k3/8/8/8/8/8/8/R3K3 w - - 0 1")
+    long_game.logs.moves_since_last_capture = 100
+    long_game.set_search_mode(True)
+    bot.engine = long_game
+    assert bot._is_search_draw() is True
+
+
+def test_bot_scores_a_threefold_search_node_as_a_draw():
+    engine = load_position()
+    clone = engine.clone()
+    clone.set_search_mode(True)
+
+    for _ in range(2):
+        for start, end in KNIGHT_SHUFFLE:
+            clone.confirm_move(find_move(clone, start, end))
+
+    bot = Bot(depth=2)
+    bot.engine = clone
+
+    assert clone.search_repetition_count() == 3
+    assert bot._is_search_draw() is True
+    assert bot._minimax(1, -math.inf, math.inf) == 0
+
+    for _ in range(len(clone._search_stack)):
+        clone.undo_move()
+    clone.set_search_mode(False)

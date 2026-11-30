@@ -78,6 +78,7 @@ def load_position(fen: str = START_FEN, last_move: Move | None = None) -> Engine
                 engine.black_king = (row, col)
 
     engine.phase_value = engine.calculate_phase_value()
+    engine.rebuild_zobrist()
 
     if last_move is not None:
         engine.logs.add_entry(last_move)
@@ -197,5 +198,6 @@ def mirror(engine: Engine) -> Engine:
                 mirrored.black_king = (row, col)
 
     mirrored.phase_value = engine.phase_value
+    mirrored.rebuild_zobrist()
     mirrored.logs.reset_position_history(mirrored.position_key())
     return mirrored

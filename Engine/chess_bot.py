@@ -122,6 +122,14 @@ class Bot:
             return True
         return self._time_up()
 
+    def _is_search_draw(self) -> bool:
+        """Draw conditions that score as zero, excluding mate/stalemate."""
+        if self.engine.logs.moves_since_last_capture >= 100:
+            return True
+        if self.engine.is_insufficient_material():
+            return True
+        return self.engine.search_repetition_count() >= 3
+
     # ---- Helpers ----
     def _get_all_legal_moves(self) -> list[Move]:
         """
@@ -152,14 +160,15 @@ class Bot:
         if self._should_abort():
             return self._evaluate_board()
 
-        # Base_Case-01  |   We reached the bottom of our search tree
+        # Base_Case-01  |   We reached the bottom of our search tree. Draws are
+        #                   checked here because no legal-move scan is needed.
         if depth == 0:
-            return self._evaluate_board()
-        
+            return 0 if self._is_search_draw() else self._evaluate_board()
+
         valid_moves = self._get_all_legal_moves()
         valid_moves = self._order_moves(valid_moves)
 
-        # Base_Case-02  |   Is the game over ? 
+        # Base_Case-02  |   Is the game over ? Checkmate takes priority over draws.
         if not valid_moves:
             kings_position = self.engine.current_kings_position()
             if self.engine.rules.king_in_check(self.engine.white_to_move, kings_position):
@@ -167,7 +176,11 @@ class Bot:
                 score  = -99999 if self.engine.white_to_move else 99999
                 return score
             # Stalemate
-            return 0 
+            return 0
+
+        # Base_Case-03  |   Insufficient material, repetition, or the 50-move rule.
+        if self._is_search_draw():
+            return 0
 
         # Recursive_Case |  Explore moves with depth - 1
         if self.engine.white_to_move:

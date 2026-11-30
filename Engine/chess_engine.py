@@ -1,4 +1,5 @@
 from enum import Enum, auto
+import random
 class Game_status(Enum):
     ONGOING = auto()
     WHITE_WINS = auto()
@@ -112,6 +113,24 @@ _populate_psqt()
 
 '''
 import math
+
+# ----------------------------------------  Zobrist keys  ----------------------------------------
+# Deterministic keys shared by repetition detection in search and, later, the
+# transposition table. A fixed seed keeps hashes stable across runs and machines.
+_ZOBRIST_RANDOM = random.Random(0x5A1B1A)
+_ZOBRIST_PIECES = {
+    piece: [_ZOBRIST_RANDOM.getrandbits(64) for _ in range(64)]
+    for piece in ("wp", "wN", "wB", "wR", "wQ", "wK",
+                  "bp", "bN", "bB", "bR", "bQ", "bK")
+}
+_ZOBRIST_CASTLING = {
+    right: _ZOBRIST_RANDOM.getrandbits(64)
+    for right in ("wK", "wQ", "bK", "bQ")
+}
+_ZOBRIST_SIDE = _ZOBRIST_RANDOM.getrandbits(64)
+_ZOBRIST_EP = tuple(_ZOBRIST_RANDOM.getrandbits(64) for _ in range(8))
+
+
 class Engine:
     def __init__(self):
         self.game_status = Game_status.ONGOING
@@ -129,11 +148,15 @@ class Engine:
         self.rules = Move_validator(self.board_state, self.logs)     # Instance for move-validation/generation
         # Derive the phase from the actual material so custom starting boards stay accurate.
         self.phase_value = self.calculate_phase_value()
+        # Incremental position identity; legal en-passant is added on demand.
+        self._zobrist_hash = self.rebuild_zobrist()
         # Repetition history always contains the position currently on the board.
         self.logs.reset_position_history(self.position_key())
         # Search clones use the same board rules but skip game-history bookkeeping.
         self.search_mode = False
         self._search_stack: list[tuple[Move, list[str], int, Move | None]] = []
+        self._search_history: list[int] = []
+        self._search_counts: dict[int, int] = {}
 
     def set_search_mode(self, enabled: bool) -> None:
         """
@@ -142,12 +165,108 @@ class Engine:
         @details Search mode is only safe between matched make/unmake pairs.
         Toggling it while a lightweight move is active would lose the data needed
         to restore that move, so the caller must unwind the search first.
+        Entering search mode also starts a private repetition history keyed by
+        the incremental Zobrist hash, leaving the game's string history intact.
         """
         if enabled == self.search_mode:
             return
         if self._search_stack:
             raise RuntimeError("cannot change search mode with an active search move")
         self.search_mode = enabled
+        if enabled:
+            current = self.position_hash()
+            self._search_history = [current]
+            self._search_counts = {current: 1}
+        else:
+            self._search_history = []
+            self._search_counts = {}
+
+    def rebuild_zobrist(self) -> int:
+        """
+        @brief Recompute the incremental hash from the current board state.
+
+        @return The new hash, so callers that replaced state directly can verify it.
+        """
+        h = 0
+        for row in range(8):
+            for col in range(8):
+                piece = self.board_state.board[row][col]
+                if piece != "..":
+                    h ^= _ZOBRIST_PIECES[piece][row * 8 + col]
+        if self.castling_right.white_king_side_rights:
+            h ^= _ZOBRIST_CASTLING["wK"]
+        if self.castling_right.white_queen_side_rights:
+            h ^= _ZOBRIST_CASTLING["wQ"]
+        if self.castling_right.black_king_side_rights:
+            h ^= _ZOBRIST_CASTLING["bK"]
+        if self.castling_right.black_queen_side_rights:
+            h ^= _ZOBRIST_CASTLING["bQ"]
+        if not self.white_to_move:
+            h ^= _ZOBRIST_SIDE
+        self._zobrist_hash = h
+        return h
+
+    def position_hash(self) -> int:
+        """
+        @brief Hash matching ``position_key()`` without building its string.
+
+        The piece placement, side to move, and castling rights are maintained
+        incrementally. Legal en-passant availability is derived from the current
+        last move and included only when a capture is actually possible.
+        """
+        h = self._zobrist_hash
+        target = self._legal_en_passant_target()
+        if target is not None:
+            h ^= _ZOBRIST_EP[target[1]]
+        return h
+
+    def search_repetition_count(self) -> int:
+        """Occurrences of the current position within the active search tree."""
+        if self._search_history:
+            current = self.position_hash()
+            return max(1, self._search_counts.get(current, 0))
+        current = self.logs.position_history[-1] if self.logs.position_history else None
+        if current is None:
+            current = self.position_key()
+            self.logs.reset_position_history(current)
+        return max(1, self.logs.position_counts.get(current, 0))
+
+    def _toggle_move_zobrist(
+        self,
+        move: Move,
+        revoked: list[str] | None,
+    ) -> None:
+        """XOR a move's reversible components into the incremental hash."""
+        if not move.end_sq:
+            return
+        start_row, start_col = move.start_sq
+        end_row, end_col = move.end_sq
+        start_index = start_row * 8 + start_col
+        end_index = end_row * 8 + end_col
+        h = self._zobrist_hash
+
+        # Moving piece (or its promotion) and any captured piece.
+        h ^= _ZOBRIST_PIECES[move.piece_moved][start_index]
+        h ^= _ZOBRIST_PIECES[move.promoted_to or move.piece_moved][end_index]
+        if move.piece_captured:
+            captured_index = (
+                start_row * 8 + end_col
+                if move.is_enpassant
+                else end_index
+            )
+            h ^= _ZOBRIST_PIECES[move.piece_captured][captured_index]
+
+        # Castling also moves the rook.
+        if move.castle_side:
+            rook_start, rook_end = CASTLE_ROOK_SQUARES[move.castle_side]
+            rook = move.piece_moved[0] + "R"
+            h ^= _ZOBRIST_PIECES[rook][rook_start[0] * 8 + rook_start[1]]
+            h ^= _ZOBRIST_PIECES[rook][rook_end[0] * 8 + rook_end[1]]
+
+        for right in revoked or ():
+            h ^= _ZOBRIST_CASTLING[right]
+        h ^= _ZOBRIST_SIDE
+        self._zobrist_hash = h
 
     def _apply_move_state(
         self,
@@ -161,6 +280,7 @@ class Engine:
         else:
             for right in revoked:
                 self._set_castling_right(right, False)
+        self._toggle_move_zobrist(move, revoked)
         self.update_kings_position(move.end_sq, move.piece_moved)
         self.update_phase_value(
             piece=move.piece_captured, promoted_to=move.promoted_to
@@ -173,6 +293,7 @@ class Engine:
         for right in revoked:
             self._set_castling_right(right, True)
         self.board_state.revert_move(move)
+        self._toggle_move_zobrist(move, revoked)
         self.update_kings_position(move.start_sq, move.piece_moved)
         self.update_phase_value(
             piece=move.piece_captured,
@@ -202,6 +323,10 @@ class Engine:
         self._search_stack.append(
             (move, revoked, previous_clock, previous_last_move)
         )
+        if self._search_history:
+            current = self.position_hash()
+            self._search_history.append(current)
+            self._search_counts[current] = self._search_counts.get(current, 0) + 1
 
     def _undo_search_move(self) -> None:
         """Unmake the most recent lightweight search move."""
@@ -211,6 +336,13 @@ class Engine:
         self._undo_move_state(move, revoked)
         self.logs.moves_since_last_capture = previous_clock
         self.logs.last_move = previous_last_move
+        if self._search_history:
+            current = self._search_history.pop()
+            remaining = self._search_counts.get(current, 1) - 1
+            if remaining > 0:
+                self._search_counts[current] = remaining
+            else:
+                self._search_counts.pop(current, None)
 
     # ---- Main-Flow ----
     def confirm_move(self,
@@ -317,6 +449,7 @@ class Engine:
         new_engine.white_king = self.white_king
         new_engine.black_king = self.black_king
         new_engine.phase_value = self.phase_value
+        new_engine._zobrist_hash = self._zobrist_hash
 
         # 2. Castling rights - a new instance, so flipping a right on the clone can never
         #    leak back and flip it on the original.
